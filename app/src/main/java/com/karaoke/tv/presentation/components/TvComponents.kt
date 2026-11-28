@@ -312,6 +312,7 @@ fun SourceBadge(
 ) {
     val (bgColor, textColor) = when (source) {
         SourceType.GOOGLE_DRIVE -> Color(0xFF1EA362) to Color.White
+        SourceType.LOCAL_SERVER -> Color(0xFF0284C7) to Color.White
     }
 
     Box(

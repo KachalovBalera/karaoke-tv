@@ -64,7 +64,7 @@ class GoogleDriveLiveVerificationTest {
             it.mimeType == "application/vnd.google-apps.folder"
         }
 
-        val folderId = karaokeFolder?.id ?: "1c4A8nQFB4lF-QayBn8bELY1X__twQLXC"
+        val folderId = karaokeFolder?.id ?: "1eig1Ukqq3lL42i1cwsmDs5BKJEnB8v9J"
         val folderName = karaokeFolder?.name ?: "Караоке"
         log("  Найдена папка: \"$folderName\" (ID: $folderId)")
 
@@ -101,6 +101,7 @@ class GoogleDriveLiveVerificationTest {
         val totalSizeGb = "%.2f GB".format(totalSizeBytes / (1024.0 * 1024.0 * 1024.0))
         log("\nИТОГО доступных MP4-файлов: $totalMp4Count")
         log("Общий объём коллекции: $totalSizeGb")
+        assertTrue("В активной облачной библиотеке должно быть не менее 4000 видеофайлов", totalMp4Count >= 4000)
 
         log("\nНазвания и размеры первых 10 файлов коллекции:")
         first10Files.forEachIndexed { index, file ->

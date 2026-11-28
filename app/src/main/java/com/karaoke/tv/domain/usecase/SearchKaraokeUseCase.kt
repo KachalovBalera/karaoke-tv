@@ -45,13 +45,19 @@ class SearchKaraokeUseCase(
             searchVariants.add("король и шут")
         }
 
+        val effectiveSource = sourceFilter ?: SourceType.GOOGLE_DRIVE
         val localEntities = searchVariants.flatMap { variant ->
-            database.songDao().searchSongsNormalized(variant).ifEmpty {
-                database.songDao().searchSongs(trimmedQuery)
+            database.songDao().searchSongsNormalizedBySource(variant, effectiveSource).ifEmpty {
+                database.songDao().searchSongsBySource(trimmedQuery, effectiveSource)
             }
         }.distinctBy { it.id }
-        val localSongs = localEntities.map { entity ->
-            val versions = database.karaokeVersionDao().getVersionsForSong(entity.id).map { it.toDomain() }
+
+        val localSongs = localEntities.mapNotNull { entity ->
+            val versions = database.karaokeVersionDao()
+                .getVersionsForSongBySource(entity.id, effectiveSource)
+                .map { it.toDomain() }
+            if (versions.isEmpty()) return@mapNotNull null
+
             val rankedVersions = rankUseCase.rank(versions, rankingPreferences)
             val best = rankedVersions.firstOrNull()
             Song(
@@ -65,8 +71,8 @@ class SearchKaraokeUseCase(
             )
         }
 
-        // If filtering by GOOGLE_DRIVE or local songs found, return local DB hits immediately
-        if (sourceFilter == SourceType.GOOGLE_DRIVE) {
+        // Strict source isolation: never mix or auto-fallback across GOOGLE_DRIVE and LOCAL_SERVER
+        if (sourceFilter != null) {
             return@withContext SearchResultState(
                 songs = localSongs,
                 errorsBySource = emptyMap(),

@@ -13,7 +13,10 @@ class Converters {
     fun fromSourceType(source: SourceType): String = source.name
 
     @TypeConverter
-    fun toSourceType(value: String): SourceType = SourceType.GOOGLE_DRIVE
+    fun toSourceType(value: String): SourceType = when (value) {
+        "LOCAL_SERVER", "LOCAL" -> SourceType.LOCAL_SERVER
+        else -> SourceType.GOOGLE_DRIVE
+    }
 
     @TypeConverter
     fun fromAvailability(status: PlaybackAvailability): String = status.name

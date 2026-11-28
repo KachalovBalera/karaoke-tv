@@ -453,16 +453,20 @@ fun PlayerScreen(
                 DisposableEffect(currentVersion.id, bearerToken) {
                     Log.d(TAG, "Initializing ExoPlayer for version: ${currentVersion.title}")
                     val rawUrl = currentVersion.videoUrl.ifBlank { currentVersion.embedUrl }
-                    val mediaUrl = if (rawUrl.isNotBlank() && rawUrl.startsWith("http")) rawUrl
-                        else "https://www.googleapis.com/drive/v3/files/${currentVersion.sourceVideoId}?alt=media"
+                    val mediaUrl = when {
+                        rawUrl.isNotBlank() && rawUrl.startsWith("http") -> rawUrl
+                        currentVersion.source == SourceType.GOOGLE_DRIVE && currentVersion.sourceVideoId.isNotBlank() ->
+                            "https://www.googleapis.com/drive/v3/files/${currentVersion.sourceVideoId}?alt=media"
+                        else -> ""
+                    }
 
                     val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-                        .setUserAgent("KaraokeTV/1.3.0 (Android TV; Media3 ExoPlayer)")
+                        .setUserAgent("KaraokeTV/1.3.1 (Android TV; Media3 ExoPlayer)")
                         .setConnectTimeoutMs(15000)
                         .setReadTimeoutMs(30000)
                         .setAllowCrossProtocolRedirects(true)
 
-                    if (!bearerToken.isNullOrBlank()) {
+                    if (currentVersion.source == SourceType.GOOGLE_DRIVE && !bearerToken.isNullOrBlank()) {
                         httpDataSourceFactory.setDefaultRequestProperties(
                             mapOf("Authorization" to "Bearer $bearerToken")
                         )
@@ -799,7 +803,7 @@ fun PlayerScreen(
                             .padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
                         Text(
-                            text = "GOOGLE DRIVE",
+                            text = currentVersion?.source?.displayName?.uppercase() ?: "GOOGLE DRIVE",
                             color = SecondaryCyan,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,

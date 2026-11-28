@@ -51,6 +51,7 @@ class PhoneServerManager(
     private val ratingRepository: RatingRepository,
     private val searchUseCase: SearchKaraokeUseCase,
     private val db: KaraokeDatabase? = null,
+    private val activeSourceProvider: () -> SourceType = { SourceType.GOOGLE_DRIVE },
     private val onPlayerAction: (action: String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -220,11 +221,12 @@ class PhoneServerManager(
                 }
 
                 uriPath == "/api/popular" && method == "GET" -> {
-                    val dbSongs = db?.songDao()?.getAllSongs()?.shuffled()?.take(8) ?: emptyList()
+                    val activeSource = activeSourceProvider()
+                    val dbSongs = db?.songDao()?.getSongsBySource(activeSource)?.shuffled()?.take(8) ?: emptyList()
                     val array = JSONArray()
                     if (dbSongs.isNotEmpty()) {
                         for (item in dbSongs) {
-                            val versions = db?.karaokeVersionDao()?.getVersionsForSong(item.id)
+                            val versions = db?.karaokeVersionDao()?.getVersionsForSongBySource(item.id, activeSource)
                             val bestVer = versions?.firstOrNull()
                             array.put(JSONObject().apply {
                                 put("id", item.id)
@@ -236,7 +238,7 @@ class PhoneServerManager(
                             })
                         }
                     } else {
-                        val popular = CategoryCatalogue.getShuffledPopularKaraoke(8, SourceType.GOOGLE_DRIVE)
+                        val popular = CategoryCatalogue.getShuffledPopularKaraoke(8, activeSource)
                         for (item in popular) {
                             array.put(JSONObject().apply {
                                 put("id", item.songId)
@@ -269,7 +271,8 @@ class PhoneServerManager(
 
                 uriPath == "/api/search" && method == "GET" -> {
                     val q = queryParams["q"] ?: ""
-                    val result = searchUseCase.execute(q, null)
+                    val activeSource = activeSourceProvider()
+                    val result = searchUseCase.execute(q, activeSource)
                     val jsonArray = JSONArray()
                     for (song in result.songs) {
                         val songObj = JSONObject().apply {
@@ -304,41 +307,37 @@ class PhoneServerManager(
                     val coverUrl = json.optString("coverUrl")
                     val participant = json.optString("participantName", "Гость").ifBlank { "Гость" }
 
-                    // Check if song exists in Room database
+                    val activeSource = activeSourceProvider()
                     val dbSong = db?.songDao()?.getSongById(songId)
                     val dbVersion = if (versionId.isNotBlank()) {
-                        db?.karaokeVersionDao()?.getVersionById(versionId)
+                        db?.karaokeVersionDao()?.getVersionById(versionId)?.takeIf { it.source == activeSource }
                     } else null
 
                     if (dbSong != null) {
-                        val verEntity = dbVersion ?: db?.karaokeVersionDao()?.getVersionsForSong(dbSong.id)?.firstOrNull()
-                        val domainVer = verEntity?.let {
-                            KaraokeVersion(
-                                id = it.id,
-                                songId = it.songId,
-                                source = it.source,
-                                sourceVideoId = it.sourceVideoId,
-                                title = it.title,
-                                channelOrAuthor = it.channelOrAuthor,
-                                thumbnailUrl = it.thumbnailUrl,
-                                durationSeconds = it.durationSeconds,
-                                videoUrl = it.videoUrl,
-                                embedUrl = it.embedUrl,
-                                quality = it.quality,
-                                karaokeScore = it.karaokeScore,
-                                userRatingAverage = it.userRatingAverage,
-                                ratingCount = it.ratingCount,
-                                isEmbeddable = it.isEmbeddable,
-                                verificationStatus = it.verificationStatus,
-                                availabilityStatus = it.availabilityStatus
-                            )
-                        } ?: KaraokeVersion(
-                            id = "gdrive_${dbSong.id}",
-                            songId = dbSong.id,
-                            source = SourceType.GOOGLE_DRIVE,
-                            sourceVideoId = "",
-                            title = "${dbSong.artist} — ${dbSong.title}",
-                            videoUrl = ""
+                        val verEntity = dbVersion ?: db?.karaokeVersionDao()?.getVersionsForSongBySource(dbSong.id, activeSource)?.firstOrNull()
+                        if (verEntity == null) {
+                            sendResponse(output, 404, "application/json", """{"error":"Песня недоступна в активном источнике (${activeSource.displayName})"}""")
+                            socket.close()
+                            return
+                        }
+                        val domainVer = KaraokeVersion(
+                            id = verEntity.id,
+                            songId = verEntity.songId,
+                            source = verEntity.source,
+                            sourceVideoId = verEntity.sourceVideoId,
+                            title = verEntity.title,
+                            channelOrAuthor = verEntity.channelOrAuthor,
+                            thumbnailUrl = verEntity.thumbnailUrl,
+                            durationSeconds = verEntity.durationSeconds,
+                            videoUrl = verEntity.videoUrl,
+                            embedUrl = verEntity.embedUrl,
+                            quality = verEntity.quality,
+                            karaokeScore = verEntity.karaokeScore,
+                            userRatingAverage = verEntity.userRatingAverage,
+                            ratingCount = verEntity.ratingCount,
+                            isEmbeddable = verEntity.isEmbeddable,
+                            verificationStatus = verEntity.verificationStatus,
+                            availabilityStatus = verEntity.availabilityStatus
                         )
                         val domainSong = Song(
                             id = dbSong.id,
@@ -350,8 +349,8 @@ class PhoneServerManager(
                             bestVersionId = domainVer.id
                         )
                         queueRepository.addToQueue(domainSong, domainVer, participant)
-                    } else {
-                        // Fallback: create Google Drive queue item
+                    } else if (activeSource == SourceType.GOOGLE_DRIVE) {
+                        // Fallback: create Google Drive queue item only when GOOGLE_DRIVE is active
                         val cleanVideoId = versionId.removePrefix("gdrive_ver_").removePrefix("gdrive_").removePrefix("local_").trim()
                         val mediaUrl = if (cleanVideoId.isNotBlank()) "https://www.googleapis.com/drive/v3/files/$cleanVideoId?alt=media" else ""
                         val dummySong = Song(
@@ -376,6 +375,10 @@ class PhoneServerManager(
                             availabilityStatus = PlaybackAvailability.AVAILABLE
                         )
                         queueRepository.addToQueue(dummySong, version, participant)
+                    } else {
+                        sendResponse(output, 404, "application/json", """{"error":"Песня не найдена в локальном каталоге"}""")
+                        socket.close()
+                        return
                     }
                     sendResponse(output, 200, "application/json", """{"status":"ok"}""")
                 }

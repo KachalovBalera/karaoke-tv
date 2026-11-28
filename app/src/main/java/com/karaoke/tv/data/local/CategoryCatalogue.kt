@@ -22,6 +22,10 @@ object CategoryCatalogue {
         database = db
     }
 
+    fun clearCache() {
+        categoryCache.clear()
+    }
+
     private val categoryKeywords = mapOf(
         "Рок" to listOf(
             "король и шут", "кино", "цой", "ленинград", "сектор газа", "би 2", "ария", "земфира",
@@ -51,30 +55,40 @@ object CategoryCatalogue {
         )
     )
 
-    suspend fun getAllCategorySongs(db: KaraokeDatabase): Map<String, List<Song>> = withContext(Dispatchers.IO) {
+    suspend fun getAllCategorySongs(
+        db: KaraokeDatabase,
+        activeSource: SourceType = SourceType.GOOGLE_DRIVE
+    ): Map<String, List<Song>> = withContext(Dispatchers.IO) {
         database = db
         val result = mutableMapOf<String, List<Song>>()
         for ((catName, _) in categoryKeywords) {
-            result[catName] = queryCategorySongs(db, catName)
+            result[catName] = queryCategorySongs(db, catName, activeSource)
         }
         result
     }
 
     /**
-     * Возвращает список проверенных реальных караоке-песен для выбранной категории.
+     * Возвращает список проверенных реальных караоке-песен строго для выбранного источника.
      */
     fun getSongsForCategory(category: String, preferredSource: SourceType? = null): List<Song> {
-        val cached = categoryCache[category]
+        val activeSource = preferredSource ?: SourceType.GOOGLE_DRIVE
+        val cacheKey = "${activeSource.name}:$category"
+        val cached = categoryCache[cacheKey]
         if (!cached.isNullOrEmpty()) return cached
 
         val db = database ?: return emptyList()
         return runBlocking(Dispatchers.IO) {
-            queryCategorySongs(db, category)
+            queryCategorySongs(db, category, activeSource)
         }
     }
 
-    private suspend fun queryCategorySongs(db: KaraokeDatabase, category: String): List<Song> {
-        val cached = categoryCache[category]
+    private suspend fun queryCategorySongs(
+        db: KaraokeDatabase,
+        category: String,
+        activeSource: SourceType = SourceType.GOOGLE_DRIVE
+    ): List<Song> {
+        val cacheKey = "${activeSource.name}:$category"
+        val cached = categoryCache[cacheKey]
         if (!cached.isNullOrEmpty()) return cached
 
         val keywords = categoryKeywords.entries.firstOrNull {
@@ -85,11 +99,11 @@ object CategoryCatalogue {
         val seenIds = mutableSetOf<String>()
 
         for (kw in keywords) {
-            val entities = db.songDao().searchSongsNormalized(kw)
+            val entities = db.songDao().searchSongsNormalizedBySource(kw, activeSource)
             for (entity in entities) {
                 if (seenIds.add(entity.id)) {
-                    val versions = db.karaokeVersionDao().getVersionsForSong(entity.id)
-                    val matchingVer = versions.firstOrNull { it.source == SourceType.GOOGLE_DRIVE } ?: versions.firstOrNull()
+                    val versions = db.karaokeVersionDao().getVersionsForSongBySource(entity.id, activeSource)
+                    val matchingVer = versions.firstOrNull()
                     if (matchingVer != null) {
                         matchedSongs.add(
                             Song(
@@ -109,13 +123,13 @@ object CategoryCatalogue {
             if (matchedSongs.size >= 30) break
         }
 
-        // Если совпадений мало, дополнить реальными песнями из общего каталога
+        // Если совпадений мало, дополнить реальными песнями строго из выбранного источника
         if (matchedSongs.size < 8) {
-            val all = db.songDao().getAllSongs().shuffled()
+            val all = db.songDao().getSongsBySource(activeSource).shuffled()
             for (entity in all) {
                 if (seenIds.add(entity.id)) {
-                    val versions = db.karaokeVersionDao().getVersionsForSong(entity.id)
-                    val matchingVer = versions.firstOrNull { it.source == SourceType.GOOGLE_DRIVE } ?: versions.firstOrNull()
+                    val versions = db.karaokeVersionDao().getVersionsForSongBySource(entity.id, activeSource)
+                    val matchingVer = versions.firstOrNull()
                     if (matchingVer != null) {
                         matchedSongs.add(
                             Song(
@@ -134,25 +148,30 @@ object CategoryCatalogue {
             }
         }
 
-        categoryCache[category] = matchedSongs
+        categoryCache[cacheKey] = matchedSongs
         return matchedSongs
     }
 
     /**
-     * Популярные караоке-песни для Главного экрана с реальными Google Drive источниками.
+     * Популярные караоке-песни для Главного экрана строго для выбранного источника.
      */
     fun getShuffledPopularKaraoke(count: Int = 6, preferredSource: SourceType? = null): List<MockPopularItem> {
-        val cached = categoryCache.values.flatten().distinctBy { it.id }
+        val activeSource = preferredSource ?: SourceType.GOOGLE_DRIVE
+        val prefix = "${activeSource.name}:"
+        val cached = categoryCache.entries
+            .filter { it.key.startsWith(prefix) }
+            .flatMap { it.value }
+            .distinctBy { it.id }
         if (cached.isNotEmpty()) {
             return cached.shuffled().take(count).map { song ->
-                val bestVer = song.versions.firstOrNull()
+                val bestVer = song.versions.firstOrNull { it.source == activeSource } ?: song.versions.firstOrNull()
                 MockPopularItem(
                     title = song.title,
                     artist = song.artist,
                     duration = "MP4",
                     songId = song.id,
                     coverUrl = song.coverUrl,
-                    source = SourceType.GOOGLE_DRIVE,
+                    source = activeSource,
                     sourceVideoId = bestVer?.sourceVideoId.orEmpty()
                 )
             }

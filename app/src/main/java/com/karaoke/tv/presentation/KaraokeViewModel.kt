@@ -12,6 +12,7 @@ import com.karaoke.tv.data.remote.gdrive.EncryptedKeyStoreManager
 import com.karaoke.tv.data.remote.gdrive.GoogleDriveRepository
 import com.karaoke.tv.data.remote.gdrive.GoogleDriveSyncManager
 import com.karaoke.tv.data.remote.gdrive.GoogleServiceAccountAuthManager
+import com.karaoke.tv.data.remote.local.LocalServerRepository
 import com.karaoke.tv.data.repository.QueueRepositoryImpl
 import com.karaoke.tv.data.repository.RatingRepositoryImpl
 import com.karaoke.tv.domain.model.KaraokeVersion
@@ -39,6 +40,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -63,12 +66,23 @@ data class UiState(
     val performanceHistory: List<String> = emptyList(),
     val audioStatus: AudioOutputStatus = AudioOutputStatus(false, "", false, ""),
     val latencyOffsetMs: Int = 0,
-    // Google Drive Sync & Auth State
+    // Source & Cloud Configuration State
+    val activeSource: SourceType = SourceType.GOOGLE_DRIVE,
     val isGoogleDriveConnected: Boolean = false,
     val googleDriveAccountEmail: String = "",
+    val googleDriveFolderId: String = KaraokeViewModel.DEFAULT_GOOGLE_DRIVE_FOLDER_ID,
+    val googleDriveFolderName: String = "Караоке",
+    val totalDriveFilesCount: Int = 0,
     val totalDriveSongsCount: Int = 0,
+    val lastDriveSyncTime: Long = 0L,
+    val driveConnectionStatusText: String = "",
     val isSyncingGoogleDrive: Boolean = false,
     val syncProgressText: String = "",
+    // Local Server State
+    val localServerUrl: String = "http://192.168.31.100:8080",
+    val totalLocalSongsCount: Int = 0,
+    val localServerStatusText: String = "",
+    val isSyncingLocalServer: Boolean = false,
     // OTA Update State
     val updateInfo: AppUpdateInfo? = null,
     val updateStatus: UpdateStatus = UpdateStatus.Idle,
@@ -83,7 +97,46 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val TAG = "KaraokeViewModel"
-        const val DEFAULT_GOOGLE_DRIVE_FOLDER_ID = "1c4A8nQFB4lF-QayBn8bELY1X__twQLXC"
+        const val DEFAULT_GOOGLE_DRIVE_FOLDER_ID = "1eig1Ukqq3lL42i1cwsmDs5BKJEnB8v9J"
+        const val DEFAULT_LOCAL_SERVER_URL = "http://192.168.31.100:8080"
+        private val LEGACY_RETIRED_FOLDER_IDS = setOf(
+            "1c4A8nQFB4lF-QayBn8bELY1X__twQLXC",
+            "1he2TGzuf0AYD4567ZG24hVwiguQv7a92"
+        )
+        private const val PREF_ACTIVE_SOURCE = "active_source_type"
+        private const val PREF_GDRIVE_FOLDER_ID = "gdrive_folder_id"
+        private const val PREF_GDRIVE_SYNCED_FOLDER_ID = "gdrive_synced_folder_id"
+        private const val PREF_GDRIVE_FOLDER_NAME = "gdrive_folder_name"
+        private const val PREF_GDRIVE_LAST_SYNC_TS = "gdrive_last_sync_ts"
+        private const val PREF_GDRIVE_TOTAL_FILES = "gdrive_total_files"
+        private const val PREF_LOCAL_SERVER_URL = "local_server_url"
+
+        /**
+         * Resolves effective cloud folder ID, transparently migrating retired/legacy IDs
+         * to the active Google Drive folder on first launch after update.
+         */
+        internal fun resolveEffectiveFolderId(persistedFolderId: String?): String {
+            val trimmed = persistedFolderId?.trim().orEmpty()
+            return if (trimmed.isBlank() || trimmed in LEGACY_RETIRED_FOLDER_IDS) {
+                DEFAULT_GOOGLE_DRIVE_FOLDER_ID
+            } else {
+                trimmed
+            }
+        }
+
+        /**
+         * Determines whether startup must run a safe migration/sync for the active Google Drive folder.
+         */
+        internal fun shouldTriggerAutoMigration(
+            activeSource: SourceType,
+            hasCredentials: Boolean,
+            activeFolderId: String,
+            syncedFolderId: String?,
+            driveSongsCount: Int
+        ): Boolean {
+            if (activeSource != SourceType.GOOGLE_DRIVE || !hasCredentials) return false
+            return driveSongsCount == 0 || syncedFolderId.orEmpty() != activeFolderId
+        }
     }
 
     private val db = KaraokeDatabase.getInstance(application)
@@ -92,12 +145,53 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
     val soundcoreManager = SoundcoreManager(application)
     val updateManager = UpdateManager(application)
 
-    // Google Drive Backend Services
+    // Google Drive & Local Server Backend Services
     val googleAuthManager = GoogleServiceAccountAuthManager()
     val googleDriveRepo = GoogleDriveRepository(googleAuthManager)
     val googleSyncManager = GoogleDriveSyncManager(db, googleDriveRepo)
+    val localServerRepo = LocalServerRepository(db)
 
     private val prefs = application.getSharedPreferences("karaoke_tv_prefs", Application.MODE_PRIVATE)
+
+    private var savedActiveSource: SourceType
+        get() = when (prefs.getString(PREF_ACTIVE_SOURCE, SourceType.GOOGLE_DRIVE.name)) {
+            SourceType.LOCAL_SERVER.name -> SourceType.LOCAL_SERVER
+            else -> SourceType.GOOGLE_DRIVE
+        }
+        set(v) = prefs.edit().putString(PREF_ACTIVE_SOURCE, v.name).apply()
+
+    private var savedFolderId: String
+        get() {
+            val raw = prefs.getString(PREF_GDRIVE_FOLDER_ID, null)
+            val resolved = resolveEffectiveFolderId(raw)
+            if (raw != resolved) {
+                prefs.edit().putString(PREF_GDRIVE_FOLDER_ID, resolved).apply()
+            }
+            return resolved
+        }
+        set(v) = prefs.edit().putString(PREF_GDRIVE_FOLDER_ID, v).apply()
+
+    private var savedSyncedFolderId: String
+        get() = prefs.getString(PREF_GDRIVE_SYNCED_FOLDER_ID, "").orEmpty()
+        set(v) = prefs.edit().putString(PREF_GDRIVE_SYNCED_FOLDER_ID, v).apply()
+
+    private var savedFolderName: String
+        get() = prefs.getString(PREF_GDRIVE_FOLDER_NAME, "Караоке")
+            ?.takeIf { it.isNotBlank() } ?: "Караоке"
+        set(v) = prefs.edit().putString(PREF_GDRIVE_FOLDER_NAME, v).apply()
+
+    private var savedLastDriveSyncTs: Long
+        get() = prefs.getLong(PREF_GDRIVE_LAST_SYNC_TS, 0L)
+        set(v) = prefs.edit().putLong(PREF_GDRIVE_LAST_SYNC_TS, v).apply()
+
+    private var savedTotalDriveFiles: Int
+        get() = prefs.getInt(PREF_GDRIVE_TOTAL_FILES, 0)
+        set(v) = prefs.edit().putInt(PREF_GDRIVE_TOTAL_FILES, v).apply()
+
+    private var savedLocalServerUrl: String
+        get() = prefs.getString(PREF_LOCAL_SERVER_URL, DEFAULT_LOCAL_SERVER_URL)
+            ?.takeIf { it.isNotBlank() } ?: DEFAULT_LOCAL_SERVER_URL
+        set(v) = prefs.edit().putString(PREF_LOCAL_SERVER_URL, v).apply()
 
     private var latencyOffset: Int
         get() = prefs.getInt(SoundcoreManager.PREF_KEY_LATENCY_OFFSET, 0)
@@ -114,6 +208,7 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         ratingRepository = ratingRepository,
         searchUseCase = searchUseCase,
         db = db,
+        activeSourceProvider = { _uiState.value.activeSource },
         onPlayerAction = { action ->
             when (action) {
                 "skip" -> skipCurrentSong()
@@ -126,8 +221,14 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
     private val _uiState = MutableStateFlow(
         UiState(
             latencyOffsetMs = latencyOffset,
-            sourcePriority = SourceType.GOOGLE_DRIVE,
-            sourceFilter = SourceType.GOOGLE_DRIVE,
+            activeSource = savedActiveSource,
+            sourcePriority = savedActiveSource,
+            sourceFilter = savedActiveSource,
+            googleDriveFolderId = savedFolderId,
+            googleDriveFolderName = savedFolderName,
+            totalDriveFilesCount = savedTotalDriveFiles,
+            lastDriveSyncTime = savedLastDriveSyncTs,
+            localServerUrl = savedLocalServerUrl,
             audioStatus = soundcoreManager.checkAudioOutput(),
             currentAppVersion = updateManager.getCurrentVersionName(),
             customManifestUrl = updateManager.customManifestUrl
@@ -147,40 +248,50 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         initialValue = emptyList()
     )
 
-    val playbackHistorySongs: StateFlow<List<Song>> = db.historyDao()
-        .getRecentHistory(100)
-        .map { entities ->
-            val seenSongIds = mutableSetOf<String>()
-            val distinctEntities = entities.filter { seenSongIds.add(it.songId) }
-            distinctEntities.map { entity ->
-                val dbSong = db.songDao().getSongById(entity.songId)
-                val versions = db.karaokeVersionDao().getVersionsForSong(entity.songId).map { it.toDomain() }
-                if (dbSong != null) {
-                    Song(
-                        id = dbSong.id,
-                        title = dbSong.title,
-                        artist = dbSong.artist,
-                        coverUrl = dbSong.coverUrl,
-                        category = dbSong.category,
-                        versions = versions.ifEmpty {
+    val playbackHistorySongs: StateFlow<List<Song>> = combine(
+        db.historyDao().getRecentHistory(100),
+        _uiState.map { it.activeSource }.distinctUntilChanged()
+    ) { entities, activeSource ->
+        val seenSongIds = mutableSetOf<String>()
+        val distinctEntities = entities.filter { seenSongIds.add(it.songId) }
+        distinctEntities.mapNotNull { entity ->
+            val dbSong = db.songDao().getSongById(entity.songId)
+            val versions = db.karaokeVersionDao()
+                .getVersionsForSongBySource(entity.songId, activeSource)
+                .map { it.toDomain() }
+            if (versions.isEmpty() && entity.source != activeSource) {
+                return@mapNotNull null
+            }
+            if (dbSong != null) {
+                Song(
+                    id = dbSong.id,
+                    title = dbSong.title,
+                    artist = dbSong.artist,
+                    coverUrl = dbSong.coverUrl,
+                    category = dbSong.category,
+                    versions = versions.ifEmpty {
+                        if (activeSource == SourceType.GOOGLE_DRIVE) {
                             listOf(createDriveVersion(entity.songId, entity.versionId, entity.title, entity.artist))
-                        },
-                        bestVersionId = versions.firstOrNull()?.id ?: entity.versionId
-                    )
-                } else {
-                    val fallbackVer = createDriveVersion(entity.songId, entity.versionId, entity.title, entity.artist)
-                    Song(
-                        id = entity.songId,
-                        title = entity.title,
-                        artist = entity.artist,
-                        coverUrl = "",
-                        category = "История",
-                        versions = listOf(fallbackVer),
-                        bestVersionId = fallbackVer.id
-                    )
-                }
+                        } else emptyList()
+                    },
+                    bestVersionId = versions.firstOrNull()?.id ?: entity.versionId
+                )
+            } else {
+                val fallbackVersions = if (activeSource == SourceType.GOOGLE_DRIVE && entity.source == SourceType.GOOGLE_DRIVE) {
+                    listOf(createDriveVersion(entity.songId, entity.versionId, entity.title, entity.artist))
+                } else emptyList()
+                Song(
+                    id = entity.songId,
+                    title = entity.title,
+                    artist = entity.artist,
+                    coverUrl = "",
+                    category = "История",
+                    versions = fallbackVersions,
+                    bestVersionId = fallbackVersions.firstOrNull()?.id
+                )
             }
         }
+    }
         .flowOn(Dispatchers.IO)
         .stateIn(
             scope = viewModelScope,
@@ -188,24 +299,28 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
             initialValue = emptyList()
         )
 
-    val favoriteSongs: StateFlow<List<Song>> = db.favoriteDao()
-        .getFavoriteSongIdsFlow()
-        .map { ids ->
-            ids.mapNotNull { id ->
-                val dbSong = db.songDao().getSongById(id) ?: return@mapNotNull null
-                val versions = db.karaokeVersionDao().getVersionsForSong(id).map { it.toDomain() }
-                Song(
-                    id = dbSong.id,
-                    title = dbSong.title,
-                    artist = dbSong.artist,
-                    coverUrl = dbSong.coverUrl,
-                    category = dbSong.category,
-                    versions = versions,
-                    bestVersionId = versions.firstOrNull()?.id,
-                    isFavorite = true
-                )
-            }
+    val favoriteSongs: StateFlow<List<Song>> = combine(
+        db.favoriteDao().getFavoriteSongIdsFlow(),
+        _uiState.map { it.activeSource }.distinctUntilChanged()
+    ) { ids, activeSource ->
+        ids.mapNotNull { id ->
+            val dbSong = db.songDao().getSongById(id) ?: return@mapNotNull null
+            val versions = db.karaokeVersionDao()
+                .getVersionsForSongBySource(id, activeSource)
+                .map { it.toDomain() }
+            if (versions.isEmpty()) return@mapNotNull null
+            Song(
+                id = dbSong.id,
+                title = dbSong.title,
+                artist = dbSong.artist,
+                coverUrl = dbSong.coverUrl,
+                category = dbSong.category,
+                versions = versions,
+                bestVersionId = versions.firstOrNull()?.id,
+                isFavorite = true
+            )
         }
+    }
         .flowOn(Dispatchers.IO)
         .stateIn(
             scope = viewModelScope,
@@ -241,35 +356,37 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
     val popularSongs: StateFlow<List<MockPopularItem>> = _popularSongs.asStateFlow()
 
     fun refreshPopularSongs() {
+        val activeSource = _uiState.value.activeSource
         viewModelScope.launch {
             val dbSongs = withContext(Dispatchers.IO) {
-                db.songDao().getAllSongs().shuffled().take(6)
+                db.songDao().getSongsBySource(activeSource).shuffled().take(6)
             }
             if (dbSongs.isNotEmpty()) {
-                val items = dbSongs.map { songEntity ->
-                    val versions = db.karaokeVersionDao().getVersionsForSong(songEntity.id)
-                    val matchingVer = versions.firstOrNull { it.source == SourceType.GOOGLE_DRIVE } ?: versions.firstOrNull()
+                val items = dbSongs.mapNotNull { songEntity ->
+                    val versions = db.karaokeVersionDao().getVersionsForSongBySource(songEntity.id, activeSource)
+                    val matchingVer = versions.firstOrNull() ?: return@mapNotNull null
                     MockPopularItem(
                         title = songEntity.title,
                         artist = songEntity.artist,
                         duration = "MP4",
                         songId = songEntity.id,
                         coverUrl = "",
-                        source = SourceType.GOOGLE_DRIVE,
-                        sourceVideoId = matchingVer?.sourceVideoId.orEmpty()
+                        source = activeSource,
+                        sourceVideoId = matchingVer.sourceVideoId
                     )
                 }
                 _popularSongs.value = items
             } else {
-                _popularSongs.value = CategoryCatalogue.getShuffledPopularKaraoke(6, SourceType.GOOGLE_DRIVE)
+                _popularSongs.value = CategoryCatalogue.getShuffledPopularKaraoke(6, activeSource)
             }
         }
     }
 
     fun refreshCategorySongs() {
+        val activeSource = _uiState.value.activeSource
         viewModelScope.launch {
             val map = withContext(Dispatchers.IO) {
-                CategoryCatalogue.getAllCategorySongs(db)
+                CategoryCatalogue.getAllCategorySongs(db, activeSource)
             }
             _uiState.value = _uiState.value.copy(songsByCategory = map)
         }
@@ -303,19 +420,32 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         val hasCreds = withContext(Dispatchers.IO) {
             googleAuthManager.tryAutoLoadCredentials(getApplication())
         }
-        val count = withContext(Dispatchers.IO) {
-            db.karaokeVersionDao().getDriveSongsCount()
+        val driveCount = withContext(Dispatchers.IO) {
+            db.karaokeVersionDao().getUniqueSongCountBySource(SourceType.GOOGLE_DRIVE)
+        }
+        val localCount = withContext(Dispatchers.IO) {
+            db.karaokeVersionDao().getUniqueSongCountBySource(SourceType.LOCAL_SERVER)
         }
         _uiState.value = _uiState.value.copy(
             isGoogleDriveConnected = hasCreds,
             googleDriveAccountEmail = googleAuthManager.clientEmail.orEmpty(),
-            totalDriveSongsCount = count
+            totalDriveSongsCount = driveCount,
+            totalLocalSongsCount = localCount,
+            driveConnectionStatusText = if (hasCreds) "Сервисный аккаунт подключён" else "Ключ не найден"
         )
         refreshPopularSongs()
         refreshCategorySongs()
-        if (hasCreds && count == 0) {
-            Log.i(TAG, "Google Drive credentials found, but Room catalog is empty. Auto-starting initial sync...")
-            syncGoogleDrive(DEFAULT_GOOGLE_DRIVE_FOLDER_ID)
+        val activeFolderId = _uiState.value.googleDriveFolderId
+        if (shouldTriggerAutoMigration(
+                activeSource = _uiState.value.activeSource,
+                hasCredentials = hasCreds,
+                activeFolderId = activeFolderId,
+                syncedFolderId = savedSyncedFolderId,
+                driveSongsCount = driveCount
+            )
+        ) {
+            Log.i(TAG, "Folder migration or initial sync required (synced='$savedSyncedFolderId' -> active='$activeFolderId'). Starting safe sync...")
+            syncGoogleDrive(activeFolderId)
         }
     }
 
@@ -328,15 +458,19 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        val activeSource = _uiState.value.activeSource
         viewModelScope.launch {
             val normalized = com.karaoke.tv.domain.engine.SongFilenameParser.normalize(query.trim())
             val matchedEntities = withContext(Dispatchers.IO) {
-                db.songDao().searchSongsNormalized(normalized).ifEmpty {
-                    db.songDao().searchSongs(query.trim())
+                db.songDao().searchSongsNormalizedBySource(normalized, activeSource).ifEmpty {
+                    db.songDao().searchSongsBySource(query.trim(), activeSource)
                 }
             }
-            val mapped = matchedEntities.take(5).map { entity ->
-                val versions = db.karaokeVersionDao().getVersionsForSong(entity.id).map { it.toDomain() }
+            val mapped = matchedEntities.take(5).mapNotNull { entity ->
+                val versions = db.karaokeVersionDao()
+                    .getVersionsForSongBySource(entity.id, activeSource)
+                    .map { it.toDomain() }
+                if (versions.isEmpty()) return@mapNotNull null
                 Song(
                     id = entity.id,
                     title = entity.title,
@@ -355,12 +489,13 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         val trimmed = query.trim()
         if (trimmed.isBlank()) return
 
+        val activeSource = _uiState.value.activeSource
         _uiState.value = _uiState.value.copy(isSearching = true, searchQuery = trimmed)
         viewModelScope.launch {
             val result = searchUseCase.execute(
                 query = trimmed,
-                sourceFilter = SourceType.GOOGLE_DRIVE,
-                rankingPreferences = RankingPreferences(preferredSource = SourceType.GOOGLE_DRIVE)
+                sourceFilter = activeSource,
+                rankingPreferences = RankingPreferences(preferredSource = activeSource)
             )
             _uiState.value = _uiState.value.copy(
                 isSearching = false,
@@ -399,35 +534,66 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         playSongNow(song, version, participantName)
     }
 
-    fun playSongNow(song: Song, version: KaraokeVersion? = null, participantName: String = "Гость") {
-        viewModelScope.launch {
-            var effectiveVersion = version ?: song.versions.firstOrNull { it.source == SourceType.GOOGLE_DRIVE }
-                ?: song.versions.firstOrNull()
-                ?: withContext(Dispatchers.IO) {
-                    db.karaokeVersionDao().getVersionsForSong(song.id).firstOrNull()?.toDomain()
-                }
-                ?: KaraokeVersion(
+    private suspend fun resolveVersionForActiveSource(
+        song: Song,
+        explicitVersion: KaraokeVersion?,
+        activeSource: SourceType
+    ): KaraokeVersion? {
+        var candidate = explicitVersion?.takeIf { it.source == activeSource }
+            ?: song.versions.firstOrNull { it.source == activeSource }
+            ?: withContext(Dispatchers.IO) {
+                db.karaokeVersionDao().getVersionsForSongBySource(song.id, activeSource).firstOrNull()?.toDomain()
+            }
+
+        if (candidate == null && activeSource == SourceType.GOOGLE_DRIVE) {
+            val rawId = song.bestVersionId?.removePrefix("gdrive_ver_")?.removePrefix("gdrive_").orEmpty()
+            if (rawId.isNotBlank() && !song.bestVersionId.orEmpty().startsWith("local_")) {
+                candidate = KaraokeVersion(
                     id = "${song.id}_gdrive",
                     songId = song.id,
                     source = SourceType.GOOGLE_DRIVE,
-                    sourceVideoId = song.bestVersionId?.removePrefix("gdrive_ver_")?.removePrefix("gdrive_").orEmpty(),
+                    sourceVideoId = rawId,
                     title = "${song.artist} — ${song.title}",
                     thumbnailUrl = song.coverUrl,
                     durationSeconds = 240,
                     quality = "MP4 / HD",
                     karaokeScore = 0.99f
                 )
-
-            val streamUrl = if (effectiveVersion.videoUrl.isNotBlank() && effectiveVersion.videoUrl.startsWith("http")) {
-                effectiveVersion.videoUrl
-            } else {
-                "https://www.googleapis.com/drive/v3/files/${effectiveVersion.sourceVideoId}?alt=media"
             }
-            effectiveVersion = effectiveVersion.copy(
-                source = SourceType.GOOGLE_DRIVE,
-                videoUrl = streamUrl,
-                embedUrl = streamUrl
-            )
+        }
+
+        if (candidate == null) return null
+
+        val streamUrl = when (activeSource) {
+            SourceType.GOOGLE_DRIVE -> {
+                if (candidate.videoUrl.isNotBlank() && candidate.videoUrl.startsWith("http")) {
+                    candidate.videoUrl
+                } else {
+                    "https://www.googleapis.com/drive/v3/files/${candidate.sourceVideoId}?alt=media"
+                }
+            }
+            SourceType.LOCAL_SERVER -> {
+                candidate.videoUrl.ifBlank { candidate.embedUrl }
+            }
+        }
+
+        return candidate.copy(
+            source = activeSource,
+            videoUrl = streamUrl,
+            embedUrl = streamUrl
+        )
+    }
+
+    fun playSongNow(song: Song, version: KaraokeVersion? = null, participantName: String = "Гость") {
+        viewModelScope.launch {
+            val activeSource = _uiState.value.activeSource
+            val effectiveVersion = resolveVersionForActiveSource(song, version, activeSource)
+            if (effectiveVersion == null) {
+                _uiState.value = _uiState.value.copy(
+                    sourceErrors = mapOf(activeSource to "Трек «${song.title}» недоступен в источнике ${activeSource.displayName}. Смените источник в Настройках.")
+                )
+                return@launch
+            }
 
             val item = queueRepository.playImmediately(song, effectiveVersion, participantName)
 
@@ -445,7 +611,7 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
                     title = song.title,
                     artist = song.artist,
                     participantName = participantName,
-                    source = SourceType.GOOGLE_DRIVE
+                    source = activeSource
                 )
             )
             db.songDao().incrementTimesSung(song.id)
@@ -455,33 +621,14 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
 
     fun addToQueue(song: Song, version: KaraokeVersion? = null, participantName: String = "Гость") {
         viewModelScope.launch {
-            var effectiveVersion = version ?: song.versions.firstOrNull { it.source == SourceType.GOOGLE_DRIVE }
-                ?: song.versions.firstOrNull()
-                ?: withContext(Dispatchers.IO) {
-                    db.karaokeVersionDao().getVersionsForSong(song.id).firstOrNull()?.toDomain()
-                }
-                ?: KaraokeVersion(
-                    id = "${song.id}_gdrive",
-                    songId = song.id,
-                    source = SourceType.GOOGLE_DRIVE,
-                    sourceVideoId = song.bestVersionId?.removePrefix("gdrive_ver_")?.removePrefix("gdrive_").orEmpty(),
-                    title = "${song.artist} — ${song.title}",
-                    thumbnailUrl = song.coverUrl,
-                    durationSeconds = 240,
-                    quality = "MP4 / HD",
-                    karaokeScore = 0.99f
+            val activeSource = _uiState.value.activeSource
+            val effectiveVersion = resolveVersionForActiveSource(song, version, activeSource)
+            if (effectiveVersion == null) {
+                _uiState.value = _uiState.value.copy(
+                    sourceErrors = mapOf(activeSource to "Трек «${song.title}» недоступен в источнике ${activeSource.displayName}.")
                 )
-
-            val streamUrl = if (effectiveVersion.videoUrl.isNotBlank() && effectiveVersion.videoUrl.startsWith("http")) {
-                effectiveVersion.videoUrl
-            } else {
-                "https://www.googleapis.com/drive/v3/files/${effectiveVersion.sourceVideoId}?alt=media"
+                return@launch
             }
-            effectiveVersion = effectiveVersion.copy(
-                source = SourceType.GOOGLE_DRIVE,
-                videoUrl = streamUrl,
-                embedUrl = streamUrl
-            )
 
             queueRepository.addToQueue(song, effectiveVersion, participantName)
             _uiState.value = _uiState.value.copy(selectedSongForDetails = null)
@@ -525,7 +672,7 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
                             title = current.songTitle,
                             artist = current.songArtist,
                             participantName = current.participantName,
-                            source = SourceType.GOOGLE_DRIVE,
+                            source = current.selectedVersion?.source ?: _uiState.value.activeSource,
                             playedAt = System.currentTimeMillis()
                         )
                     )
@@ -589,16 +736,36 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
     fun removeQueueItem(id: Long) = viewModelScope.launch { queueRepository.removeFromQueue(id) }
     fun clearQueue() = viewModelScope.launch { queueRepository.clearQueue() }
 
+    fun selectActiveSource(source: SourceType) {
+        if (_uiState.value.activeSource == source) return
+        savedActiveSource = source
+        CategoryCatalogue.clearCache()
+        _uiState.value = _uiState.value.copy(
+            activeSource = source,
+            sourcePriority = source,
+            sourceFilter = source,
+            searchResults = emptyList(),
+            searchSuggestions = emptyList(),
+            sourceErrors = emptyMap()
+        )
+        refreshPopularSongs()
+        refreshCategorySongs()
+        val currentQuery = _uiState.value.searchQuery
+        if (currentQuery.isNotBlank()) {
+            executeSearch(currentQuery)
+        }
+    }
+
     fun setSourcePriority(source: SourceType?) {
-        // Sole source is always Google Drive
+        if (source != null) selectActiveSource(source)
     }
 
     fun setSelectedSource(source: SourceType) {
-        // Sole source is always Google Drive
+        selectActiveSource(source)
     }
 
     fun setSourceFilter(source: SourceType?) {
-        // Sole source is always Google Drive
+        if (source != null) selectActiveSource(source)
     }
 
     fun clearSuggestions() {
@@ -609,12 +776,11 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
         return googleAuthManager.getAccessToken(forceRefresh)
     }
 
-    fun syncGoogleDrive(folderId: String = DEFAULT_GOOGLE_DRIVE_FOLDER_ID) {
-        if (_uiState.value.isSyncingGoogleDrive) return
+    fun testGoogleDriveConnection() {
+        val folderId = _uiState.value.googleDriveFolderId
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(
-                isSyncingGoogleDrive = true,
-                syncProgressText = "Подключение к Google Диску..."
+                driveConnectionStatusText = "Проверка соединения с папкой..."
             )
             try {
                 if (!googleAuthManager.hasCredentials()) {
@@ -622,28 +788,182 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
                         googleAuthManager.tryAutoLoadCredentials(getApplication())
                     }
                 }
-                val result = googleSyncManager.syncFolder(folderId) { progress ->
-                    _uiState.value = _uiState.value.copy(
-                        syncProgressText = "Страница ${progress.currentPage} (${progress.totalScannedFiles} файлов)..."
-                    )
+                val meta = googleDriveRepo.getFolderMetadata(folderId)
+                savedFolderName = meta.name
+                _uiState.value = _uiState.value.copy(
+                    isGoogleDriveConnected = true,
+                    googleDriveAccountEmail = googleAuthManager.clientEmail.orEmpty(),
+                    googleDriveFolderName = meta.name,
+                    driveConnectionStatusText = "Подключено: папка «${meta.name}» доступна"
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Connection test error: ${e.message}", e)
+                _uiState.value = _uiState.value.copy(
+                    driveConnectionStatusText = "Ошибка доступа: ${e.localizedMessage ?: "Сбой соединения"}"
+                )
+            }
+        }
+    }
+
+    fun updateGoogleDriveFolderId(newFolderId: String) {
+        val cleanId = newFolderId.trim()
+        if (cleanId.isBlank()) {
+            _uiState.value = _uiState.value.copy(
+                driveConnectionStatusText = "Folder ID не может быть пустым"
+            )
+            return
+        }
+        val previousFolderId = _uiState.value.googleDriveFolderId
+        val previousFolderName = _uiState.value.googleDriveFolderName
+
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(
+                isSyncingGoogleDrive = true,
+                driveConnectionStatusText = "Проверка доступа к папке $cleanId...",
+                syncProgressText = "Проверка прав доступа..."
+            )
+            try {
+                if (!googleAuthManager.hasCredentials()) {
+                    withContext(Dispatchers.IO) {
+                        googleAuthManager.tryAutoLoadCredentials(getApplication())
+                    }
                 }
-                val count = withContext(Dispatchers.IO) {
-                    db.karaokeVersionDao().getDriveSongsCount()
-                }
+                val meta = googleDriveRepo.getFolderMetadata(cleanId)
+                savedFolderId = cleanId
+                savedFolderName = meta.name
+                _uiState.value = _uiState.value.copy(
+                    googleDriveFolderId = cleanId,
+                    googleDriveFolderName = meta.name,
+                    driveConnectionStatusText = "Доступ подтверждён: «${meta.name}»"
+                )
+                performGoogleDriveSync(
+                    folderId = cleanId,
+                    rollbackFolderId = previousFolderId,
+                    rollbackFolderName = previousFolderName
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed switching folder to $cleanId, rolling back to $previousFolderId", e)
+                savedFolderId = previousFolderId
+                savedFolderName = previousFolderName
                 _uiState.value = _uiState.value.copy(
                     isSyncingGoogleDrive = false,
-                    syncProgressText = "Синхронизировано ${result.totalUniqueSongs} песен (${result.totalVersions} версий)",
-                    totalDriveSongsCount = count,
-                    isGoogleDriveConnected = true,
-                    googleDriveAccountEmail = googleAuthManager.clientEmail.orEmpty()
+                    googleDriveFolderId = previousFolderId,
+                    googleDriveFolderName = previousFolderName,
+                    driveConnectionStatusText = "Откат к прежней папке: ${e.localizedMessage ?: "Нет доступа"}",
+                    syncProgressText = "Ошибка смены папки (выполнен откат)"
+                )
+            }
+        }
+    }
+
+    fun syncGoogleDrive(folderId: String = _uiState.value.googleDriveFolderId) {
+        if (_uiState.value.isSyncingGoogleDrive) return
+        viewModelScope.launch {
+            performGoogleDriveSync(folderId = folderId, rollbackFolderId = null, rollbackFolderName = null)
+        }
+    }
+
+    private suspend fun performGoogleDriveSync(
+        folderId: String,
+        rollbackFolderId: String?,
+        rollbackFolderName: String?
+    ) {
+        _uiState.value = _uiState.value.copy(
+            isSyncingGoogleDrive = true,
+            syncProgressText = "Подключение к Google Диску..."
+        )
+        try {
+            if (!googleAuthManager.hasCredentials()) {
+                withContext(Dispatchers.IO) {
+                    googleAuthManager.tryAutoLoadCredentials(getApplication())
+                }
+            }
+            val meta = runCatching { googleDriveRepo.getFolderMetadata(folderId) }.getOrNull()
+            if (meta != null) {
+                savedFolderName = meta.name
+            }
+
+            val result = googleSyncManager.syncFolder(folderId) { progress ->
+                _uiState.value = _uiState.value.copy(
+                    syncProgressText = "Страница ${progress.currentPage} (${progress.totalScannedFiles} файлов)..."
+                )
+            }
+            val uniqueCount = withContext(Dispatchers.IO) {
+                db.karaokeVersionDao().getUniqueSongCountBySource(SourceType.GOOGLE_DRIVE)
+            }
+            val syncTs = System.currentTimeMillis()
+            savedSyncedFolderId = folderId
+            savedLastDriveSyncTs = syncTs
+            savedTotalDriveFiles = result.totalDriveFiles
+
+            CategoryCatalogue.clearCache()
+            _uiState.value = _uiState.value.copy(
+                isSyncingGoogleDrive = false,
+                googleDriveFolderName = meta?.name ?: _uiState.value.googleDriveFolderName,
+                syncProgressText = "Синхронизировано ${result.totalUniqueSongs} песен (${result.totalDriveFiles} MP4, удалено старых версий: ${result.removedStaleVersions})",
+                totalDriveFilesCount = result.totalDriveFiles,
+                totalDriveSongsCount = uniqueCount,
+                lastDriveSyncTime = syncTs,
+                isGoogleDriveConnected = true,
+                googleDriveAccountEmail = googleAuthManager.clientEmail.orEmpty(),
+                driveConnectionStatusText = "Синхронизация завершена"
+            )
+            refreshPopularSongs()
+            refreshCategorySongs()
+        } catch (e: Exception) {
+            Log.e(TAG, "Google Drive sync error: ${e.message}", e)
+            if (rollbackFolderId != null && rollbackFolderName != null) {
+                savedFolderId = rollbackFolderId
+                savedFolderName = rollbackFolderName
+                _uiState.value = _uiState.value.copy(
+                    isSyncingGoogleDrive = false,
+                    googleDriveFolderId = rollbackFolderId,
+                    googleDriveFolderName = rollbackFolderName,
+                    driveConnectionStatusText = "Откат папки после ошибки: ${e.localizedMessage ?: "Сбой"}",
+                    syncProgressText = "Ошибка синхронизации (выполнен откат): ${e.localizedMessage ?: "Сбой соединения"}"
+                )
+            } else {
+                _uiState.value = _uiState.value.copy(
+                    isSyncingGoogleDrive = false,
+                    driveConnectionStatusText = "Ошибка: ${e.localizedMessage ?: "Сбой соединения"}",
+                    syncProgressText = "Ошибка синхронизации: ${e.localizedMessage ?: "Сбой соединения"}"
+                )
+            }
+        }
+    }
+
+    fun updateLocalServerUrl(url: String) {
+        val clean = url.trim().trimEnd('/')
+        if (clean.isBlank()) return
+        savedLocalServerUrl = clean
+        _uiState.value = _uiState.value.copy(localServerUrl = clean)
+    }
+
+    fun syncLocalServer() {
+        if (_uiState.value.isSyncingLocalServer) return
+        val url = _uiState.value.localServerUrl
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(
+                isSyncingLocalServer = true,
+                localServerStatusText = "Подключение к $url..."
+            )
+            try {
+                val res = localServerRepo.syncCatalog(url)
+                val localCount = withContext(Dispatchers.IO) {
+                    db.karaokeVersionDao().getUniqueSongCountBySource(SourceType.LOCAL_SERVER)
+                }
+                CategoryCatalogue.clearCache()
+                _uiState.value = _uiState.value.copy(
+                    isSyncingLocalServer = false,
+                    totalLocalSongsCount = localCount,
+                    localServerStatusText = "Синхронизировано ${res.totalUniqueSongs} песен (${res.totalFiles} файлов)"
                 )
                 refreshPopularSongs()
                 refreshCategorySongs()
             } catch (e: Exception) {
-                Log.e(TAG, "Google Drive sync error: ${e.message}", e)
                 _uiState.value = _uiState.value.copy(
-                    isSyncingGoogleDrive = false,
-                    syncProgressText = "Ошибка синхронизации: ${e.localizedMessage ?: "Сбой соединения"}"
+                    isSyncingLocalServer = false,
+                    localServerStatusText = "Сервер недоступен: ${e.localizedMessage ?: "Нет связи"}"
                 )
             }
         }
@@ -697,8 +1017,8 @@ class KaraokeViewModel(application: Application) : AndroidViewModel(application)
                 isPlayerOpen = false,
                 totalDriveSongsCount = 0
             )
-            if (googleAuthManager.hasCredentials()) {
-                syncGoogleDrive(DEFAULT_GOOGLE_DRIVE_FOLDER_ID)
+            if (_uiState.value.activeSource == SourceType.GOOGLE_DRIVE && googleAuthManager.hasCredentials()) {
+                syncGoogleDrive(_uiState.value.googleDriveFolderId)
             }
         }
     }
